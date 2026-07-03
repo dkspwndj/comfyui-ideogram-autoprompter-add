@@ -48,14 +48,28 @@ def _wrap(draw, text, font, max_w):
     return lines
 
 
-def _render_preview(boxes, width, height):
-    # Render the regions + prompts on a black canvas, mirroring the JS editor.
+def _render_preview(boxes, width, height, bg=None, bg_opacity=100):
+    # Render the regions + prompts over an optional reference background.
     long_edge = max(width, height)
     scale = min(1.0, 1024 / long_edge) if long_edge > 0 else 1.0
-    rw = max(1, round(width * scale))
-    rh = max(1, round(height * scale))
+    if bg is not None:
+        iw, ih = bg.size
+        ilong = max(iw, ih)
+        iscale = min(1.0, 1024 / ilong) if ilong > 0 else 1.0
+        rw = max(1, round(iw * iscale))
+        rh = max(1, round(ih * iscale))
+        base = bg.convert("RGB").resize((rw, rh), Image.LANCZOS).convert("RGBA")
+        opa = max(0.0, min(1.0, float(bg_opacity) / 100.0))
+        if opa < 1.0:
+            black = Image.new("RGBA", (rw, rh), (0, 0, 0, 255))
+            img = Image.blend(black, base, opa)
+        else:
+            img = base
+    else:
+        rw = max(1, round(width * scale))
+        rh = max(1, round(height * scale))
+        img = Image.new("RGBA", (rw, rh), (0, 0, 0, 255))
 
-    img = Image.new("RGBA", (rw, rh), (0, 0, 0, 255))
     overlay = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     fs = max(10, round(rh / 64))
@@ -122,6 +136,50 @@ def _norm_bbox(box):
     return [ymin, xmin, ymax, xmax]
 
 
+def _box_from_element(el):
+    if not isinstance(el, dict):
+        return None
+    box = {
+        "x": 0.05,
+        "y": 0.05,
+        "w": 0.2,
+        "h": 0.2,
+        "type": "text" if el.get("type") == "text" else "obj",
+        "text": el.get("text", ""),
+        "desc": el.get("desc", ""),
+        "palette": _palette(el.get("color_palette", []))[:MAX_ELEM_COLORS] if "color_palette" in el else [],
+    }
+    bb = el.get("bbox")
+    if isinstance(bb, list) and len(bb) == 4:
+        try:
+            ymin, xmin, ymax, xmax = [max(0, min(1000, float(v))) / 1000.0 for v in bb]
+            if xmin > xmax:
+                xmin, xmax = xmax, xmin
+            if ymin > ymax:
+                ymin, ymax = ymax, ymin
+            box.update({"x": xmin, "y": ymin, "w": xmax - xmin, "h": ymax - ymin})
+        except Exception:
+            box["nobbox"] = True
+    else:
+        box["nobbox"] = True
+    return box
+
+
+def _caption_import(import_json):
+    if not import_json or not import_json.strip():
+        return {}, []
+    try:
+        cap = json.loads(import_json)
+    except json.JSONDecodeError:
+        return {}, []
+    if not isinstance(cap, dict):
+        return {}, []
+    cd = cap.get("compositional_deconstruction") or {}
+    elements = cd.get("elements") if isinstance(cd, dict) else []
+    boxes = [_box_from_element(el) for el in elements] if isinstance(elements, list) else []
+    return cap, [b for b in boxes if b is not None]
+
+
 def _palette(colors):
     if isinstance(colors, dict):
         colors = colors.values()
@@ -156,6 +214,9 @@ def _parse_json_list(s):
         except json.JSONDecodeError:
             pass
     return []
+
+
+MAX_ELEM_COLORS = 5
 
 
 class Ideogram4Autoprompter(io.ComfyNode):
@@ -202,6 +263,8 @@ assembled caption JSON string (plus a preview).""",
                                 tooltip="Serialized regions from the editor (managed by the node UI)."),
                 io.String.Input("ai_state", default="", socketless=True, advanced=True,
                                 tooltip="Serialized autoprompter UI state (managed by the node UI; never the API key)."),
+                io.String.Input("manual_shapes_data", default="", socketless=True, advanced=True,
+                                tooltip="Serialized manual shape overlay from the editor (managed by the node UI)."),
             ],
             outputs=[
                 io.String.Output(display_name="prompt"),
@@ -212,12 +275,13 @@ assembled caption JSON string (plus a preview).""",
     @classmethod
     def execute(cls, width, height, background, style,
                 high_level_description="", aesthetics="", lighting="", medium="",
-                style_palette_data="", elements_data="", ai_state="") -> io.NodeOutput:
+                style_palette_data="", elements_data="", ai_state="", manual_shapes_data="") -> io.NodeOutput:
         boxes = _parse_json_list(elements_data)
 
         caption = {}
-        if high_level_description.strip():
-            caption["high_level_description"] = high_level_description
+        resolved_hld = high_level_description
+        if resolved_hld.strip():
+            caption["high_level_description"] = resolved_hld
 
         kind = style["style"]                               # "none" | "photo" | "art_style"
         if kind != "none":

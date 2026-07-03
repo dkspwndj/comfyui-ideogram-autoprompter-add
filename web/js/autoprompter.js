@@ -56,9 +56,13 @@ function injectStyle() {
     .ideoap-area:focus, .ideoap-input:focus { border-color:#fff; outline:none; }
     .ideoap-input { resize:none; }
     .ideoap-select { background:#000; border:1px solid #2c2c2c; border-radius:5px; color:#f0f0f0; font:11px ui-sans-serif,system-ui,sans-serif; padding:3px 6px; flex:1; min-width:80px; }
+    .ideoap-color { width:28px; height:22px; padding:0; border:1px solid #3a3a3a; border-radius:5px; background:#000; cursor:pointer; flex-shrink:0; }
     .ideoap-drop { flex:1; min-width:120px; display:flex; align-items:center; justify-content:center; gap:8px; min-height:40px; border:1px dashed #333; border-radius:5px; color:#7a7a7a; font:11px ui-sans-serif,system-ui,sans-serif; cursor:pointer; padding:4px; text-align:center; transition:border-color .12s,color .12s; }
     .ideoap-drop:hover, .ideoap-drop.drag { border-color:#fff; color:#ccc; }
     .ideoap-thumb { height:40px; width:auto; max-width:80px; border-radius:4px; border:1px solid #2c2c2c; object-fit:cover; }
+    .ideoap-bgctrl { display:flex; align-items:center; gap:6px; flex-wrap:nowrap; flex:1 1 260px; min-width:240px; }
+    .ideoap-range { width:150px; min-width:110px; accent-color:#fff; }
+    .ideoap-bgval { color:#8a8a8a; font:10px ui-sans-serif,system-ui,sans-serif; min-width:34px; text-align:right; }
     .ideoap-status { font:11px ui-sans-serif,system-ui,sans-serif; color:#8a8a8a; min-height:14px; flex:1; }
     .ideoap-status.err { color:#ff6b6b; }
     .ideoap-sw { width:20px; height:20px; border:1px solid #444; border-radius:4px; cursor:pointer; flex-shrink:0; position:relative; }
@@ -81,19 +85,16 @@ app.registerExtension({
     chainCallback(nodeType.prototype, "onNodeCreated", function () {
       const node = this;
       const findW = (n) => node.widgets?.find((w) => w.name === n);
-      const elementsWidget = findW("elements_data");
-      const stylePaletteWidget = findW("style_palette_data");
-      const aiStateWidget = findW("ai_state");
       const wWidget = findW("width"), hWidget = findW("height");
 
       // Hide the data widgets while keeping them serializable.
       function hideDataWidgets() {
-        for (const w of [elementsWidget, stylePaletteWidget, aiStateWidget]) {
+        for (const w of [findW("elements_data"), findW("style_palette_data"), findW("ai_state"), findW("manual_shapes_data")]) {
           if (!w) continue;
           w.hidden = true;
           w.computeSize = () => [0, -4];
         }
-        for (const name of ["elements_data", "style_palette_data", "ai_state"]) {
+        for (const name of ["elements_data", "style_palette_data", "ai_state", "manual_shapes_data"]) {
           const i = node.inputs?.findIndex((inp) => inp.name === name);
           if (i != null && i !== -1) node.removeInput(i);
         }
@@ -101,9 +102,18 @@ app.registerExtension({
       hideDataWidgets();
 
       node._boxes = [];        // {x,y,w,h normalized 0-1, type, text, desc, palette[]}
+      node._manualShapes = []; // editor-only overlays linked to manual bbox regions
       node._stylePalette = []; // global style color palette (hex[])
       node._activeIdx = -1;
+      node._colorTargetIdx = -1;
       node._drawing = false;
+      node._shapeDrawing = false;
+      node._shapeStartN = null;
+      node._shapeDraft = null;
+      node._shapeAtStart = null;
+      node._bezierPending = null;
+      node._diagClosed = null;
+      node._diagCursor = null;
       node._dragMode = null;
       node._dragStartN = null;
       node._boxAtStart = null;
@@ -116,10 +126,13 @@ app.registerExtension({
       // AI state (serialized to ai_state, minus the API key) + transient image/key.
       node._ai = { backend: "local", idea: "", local_model: DEFAULT_LOCAL_MODEL,
         gemini_model: "", unload_after: true, four_bit: false, density: "normal", attn: "auto",
-        ollama_host: DEFAULT_OLLAMA_HOST, ollama_model: "", openrouter_model: "", think: false };
+        ollama_host: DEFAULT_OLLAMA_HOST, ollama_model: "", think: false };
       node._apiKey = "";       // session only — never serialized
-      node._orKey = "";        // OpenRouter key — session only, never serialized
       node._image = null;      // { b64, url } — session only
+      node._bgImage = null;    // editor background only; not sent to the AI backend
+      node._bgOpacity = 65;
+      node._shapeTool = "select";
+      node._shapeColor = "#ffffff";
       node._gening = false;
 
       // ── DOM ──
@@ -140,9 +153,7 @@ app.registerExtension({
       const ollamaBtn = document.createElement("button"); ollamaBtn.className = "ideoap-btn"; ollamaBtn.textContent = "Ollama";
       ollamaBtn.title = "Ollama (llama.cpp / GGUF) — fastest on most GPUs. Needs `ollama serve` running.";
       const gemBtn = document.createElement("button"); gemBtn.className = "ideoap-btn"; gemBtn.textContent = "Gemini";
-      const orBtn = document.createElement("button"); orBtn.className = "ideoap-btn"; orBtn.textContent = "OpenRouter";
-      orBtn.title = "OpenRouter — one key, hundreds of hosted vision models (GPT-4o, Claude, Gemini, Qwen-VL…).";
-      backendRow.appendChild(localBtn); backendRow.appendChild(ollamaBtn); backendRow.appendChild(gemBtn); backendRow.appendChild(orBtn);
+      backendRow.appendChild(localBtn); backendRow.appendChild(ollamaBtn); backendRow.appendChild(gemBtn);
       // detail / object-density segmented control
       const densSpacer = document.createElement("span"); densSpacer.style.flex = "1"; backendRow.appendChild(densSpacer);
       const densLbl = document.createElement("span"); densLbl.className = "ideoap-lbl"; densLbl.textContent = "Detail";
@@ -171,8 +182,76 @@ app.registerExtension({
       fileInput.type = "file"; fileInput.accept = "image/*"; fileInput.style.display = "none";
       const generateBtn = document.createElement("button");
       generateBtn.className = "ideoap-btn primary"; generateBtn.textContent = "Generate";
+      const bgInput = document.createElement("input");
+      bgInput.type = "file"; bgInput.accept = "image/*"; bgInput.style.display = "none";
+      const bgCtrl = document.createElement("div");
+      bgCtrl.className = "ideoap-bgctrl";
+      const importBgBtn = document.createElement("button");
+      importBgBtn.className = "ideoap-btn"; importBgBtn.textContent = "Import BG";
+      importBgBtn.title = "Show a local image behind the bbox canvas. This is only for editor alignment.";
+      const clearBgBtn = document.createElement("button");
+      clearBgBtn.className = "ideoap-btn"; clearBgBtn.textContent = "Clear BG";
+      clearBgBtn.title = "Remove the editor background image.";
+      const bgOpacity = document.createElement("input");
+      bgOpacity.className = "ideoap-range"; bgOpacity.type = "range";
+      bgOpacity.min = "0"; bgOpacity.max = "100"; bgOpacity.step = "1"; bgOpacity.value = String(node._bgOpacity);
+      bgOpacity.title = "Background opacity";
+      const bgOpacityVal = document.createElement("span");
+      bgOpacityVal.className = "ideoap-bgval"; bgOpacityVal.textContent = `${node._bgOpacity}%`;
+      bgCtrl.appendChild(importBgBtn); bgCtrl.appendChild(clearBgBtn); bgCtrl.appendChild(bgOpacity); bgCtrl.appendChild(bgOpacityVal);
       genRow.appendChild(drop); genRow.appendChild(fileInput); genRow.appendChild(generateBtn);
+      genRow.appendChild(bgInput); genRow.appendChild(bgCtrl);
       aiBar.appendChild(genRow);
+
+      const shapeBar = document.createElement("div");
+      shapeBar.className = "ideoap-bar";
+      const shapeLbl = document.createElement("span");
+      shapeLbl.className = "ideoap-lbl";
+      shapeLbl.textContent = "Manual";
+      shapeBar.appendChild(shapeLbl);
+      const shapeBtns = {};
+      const SHAPE_TOOLS = [
+        ["select", "Select", "Select, move, or resize bbox regions"],
+        ["ellipse", "Ellipse", "Drag an oval or circle guidance region"],
+        ["diagonal", "Diagonal", "Drag a diagonal composition line"],
+        ["diagclosed", "Closed diag", "Click straight segments, then click within 5px of the start to close"],
+        ["curve", "Curve", "Draw a freehand curve guidance region"],
+        ["bezier", "Bezier", "Drag endpoints, move to bend the curve, then click to commit"],
+      ];
+      const shapeColor = document.createElement("input");
+      shapeColor.type = "color";
+      shapeColor.className = "ideoap-color";
+      shapeColor.value = node._shapeColor;
+      shapeColor.title = "Primary color for new manual regions";
+      const clearShapesBtn = document.createElement("button");
+      clearShapesBtn.className = "ideoap-btn";
+      clearShapesBtn.textContent = "Clear shapes";
+      clearShapesBtn.title = "Remove manual shape overlays and their linked manual regions";
+      for (const [id, label, title] of SHAPE_TOOLS) {
+        const btn = document.createElement("button");
+        btn.className = "ideoap-btn" + (id === node._shapeTool ? " active" : "");
+        btn.textContent = label;
+        btn.title = title;
+        btn.addEventListener("mousedown", (e) => e.stopPropagation());
+        btn.addEventListener("click", () => setShapeTool(id));
+        shapeBtns[id] = btn;
+        shapeBar.appendChild(btn);
+      }
+      shapeColor.addEventListener("mousedown", (e) => e.stopPropagation());
+      shapeColor.addEventListener("input", () => {
+        node._shapeColor = shapeColor.value;
+        const b = node._boxes[node._colorTargetIdx];
+        if (b) {
+          b.palette = b.palette || [];
+          b.palette[0] = shapeColor.value;
+          syncShapeColorForBox(b);
+          serialize(); renderPanel(); drawCanvas(); updateTokens();
+        }
+      });
+      clearShapesBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+      shapeBar.appendChild(shapeColor);
+      shapeBar.appendChild(clearShapesBtn);
+      aiBar.appendChild(shapeBar);
 
       // gemini-only row (api key + fetch + model)
       const gemRow = document.createElement("div");
@@ -212,24 +291,6 @@ app.registerExtension({
       ollamaHint.style.cssText = "color:#8a8a8a; font:11px ui-sans-serif,system-ui,sans-serif;";
       ollamaHint.innerHTML = 'Fastest engine. Start it with <span style="color:#fff;">ollama serve</span> and pull a vision model, e.g. <span style="color:#fff;">ollama pull qwen2.5vl</span>.';
       aiBar.appendChild(ollamaHint);
-
-      // openrouter row (api key + fetch + model select)
-      const orRow = document.createElement("div");
-      orRow.className = "ideoap-row";
-      const orKeyInput = document.createElement("input");
-      orKeyInput.className = "ideoap-input"; orKeyInput.type = "password";
-      orKeyInput.placeholder = "OpenRouter API key"; orKeyInput.style.flex = "1"; orKeyInput.style.minWidth = "120px";
-      const orFetchBtn = document.createElement("button"); orFetchBtn.className = "ideoap-btn"; orFetchBtn.textContent = "Fetch models";
-      const orSelect = document.createElement("select"); orSelect.className = "ideoap-select";
-      const orph = document.createElement("option"); orph.value = ""; orph.textContent = "— models —"; orSelect.appendChild(orph);
-      orRow.appendChild(orKeyInput); orRow.appendChild(orFetchBtn); orRow.appendChild(orSelect);
-      aiBar.appendChild(orRow);
-
-      const orHint = document.createElement("div");
-      orHint.className = "ideoap-status";
-      orHint.style.cssText = "color:#8a8a8a; font:11px ui-sans-serif,system-ui,sans-serif;";
-      orHint.innerHTML = 'Get a key from <a href="https://openrouter.ai/keys" target="_blank" rel="noopener" style="color:#fff; text-decoration:underline;">openrouter.ai/keys</a>. Fetch lists vision-capable models only.';
-      aiBar.appendChild(orHint);
 
       // local-only row (model id + 4-bit)
       const localRow = document.createElement("div");
@@ -467,6 +528,205 @@ app.registerExtension({
         }
         return mode === "move" ? { ...start, x, y } : normalizeBox({ ...start, x, y, w, h });
       }
+      function r4(v) { return Math.round(v * 10000) / 10000; }
+      function makeId(prefix) { return prefix + "-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7); }
+      function setShapeTool(id) {
+        if (!shapeBtns[id]) id = "select";
+        if (node._bezierPending && id !== "bezier") cancelBezier();
+        if (node._diagClosed && id !== "diagclosed") cancelDiagClosed();
+        node._shapeTool = id;
+        for (const k in shapeBtns) shapeBtns[k].classList.toggle("active", k === id);
+        canvasEl.title = id === "select"
+          ? "Drag to draw · click to select · alt-click overlap · dbl-click edit · Del remove · Ctrl/Cmd+C/V/D copy/paste/duplicate"
+          : "Drag on the canvas to add " + id + " composition guidance";
+        drawCanvas();
+      }
+      function sampleBezier(p0, c, p1) {
+        const pts = [];
+        for (let i = 0; i <= 32; i++) {
+          const t = i / 32, mt = 1 - t;
+          pts.push([
+            r4(mt * mt * p0[0] + 2 * mt * t * c[0] + t * t * p1[0]),
+            r4(mt * mt * p0[1] + 2 * mt * t * c[1] + t * t * p1[1]),
+          ]);
+        }
+        return pts;
+      }
+      function updateBezier(shape, c) {
+        shape.c = [r4(clamp01(c.x)), r4(clamp01(c.y))];
+        shape.pts = sampleBezier(shape.p0, shape.c, shape.p1);
+      }
+      function cancelBezier() {
+        node._bezierPending = null;
+        node._shapeDraft = null;
+        drawCanvas();
+      }
+      function commitBezier() {
+        const shape = node._bezierPending;
+        node._bezierPending = null;
+        node._shapeDraft = null;
+        if (shape && commitManualShape(shape)) {
+          commit(); fitNode();
+        } else {
+          drawCanvas();
+        }
+      }
+      const CLOSE_DIAG_PX = 5;
+      function cancelDiagClosed() {
+        node._diagClosed = null;
+        node._diagCursor = null;
+        node._shapeDraft = null;
+        drawCanvas();
+      }
+      function diagNearStart(pt) {
+        if (!node._diagClosed || node._diagClosed.pts.length < 3) return false;
+        const s = node._diagClosed.pts[0];
+        return Math.hypot((pt[0] - s[0]) * logW(), (pt[1] - s[1]) * logH()) <= CLOSE_DIAG_PX;
+      }
+      function updateDiagPreview() {
+        if (!node._diagClosed) {
+          node._shapeDraft = null;
+          return;
+        }
+        const pts = node._diagCursor ? [...node._diagClosed.pts, node._diagCursor] : node._diagClosed.pts.slice();
+        node._shapeDraft = { ...node._diagClosed, pts };
+      }
+      function commitDiagClosed() {
+        const shape = node._diagClosed;
+        node._diagClosed = null;
+        node._diagCursor = null;
+        node._shapeDraft = null;
+        if (shape && shape.pts.length >= 3) {
+          const closed = { ...shape, closed: true, pts: [...shape.pts, shape.pts[0]] };
+          if (commitManualShape(closed)) {
+            commit(); fitNode();
+            return;
+          }
+        }
+        drawCanvas();
+      }
+      function addDiagClosedPoint(mN) {
+        const pt = [r4(clamp01(mN.x)), r4(clamp01(mN.y))];
+        if (!node._diagClosed) {
+          node._diagClosed = { id: makeId("shape"), type: "diagclosed", color: node._shapeColor || "#ffffff", closed: false, pts: [pt] };
+          node._diagCursor = pt;
+          updateDiagPreview();
+          drawCanvas();
+          return;
+        }
+        if (diagNearStart(pt)) {
+          commitDiagClosed();
+          return;
+        }
+        const last = node._diagClosed.pts[node._diagClosed.pts.length - 1];
+        if (Math.hypot((pt[0] - last[0]) * logW(), (pt[1] - last[1]) * logH()) >= 3) {
+          node._diagClosed.pts.push(pt);
+        }
+        node._diagCursor = pt;
+        updateDiagPreview();
+        drawCanvas();
+      }
+      function shapeBounds(shape) {
+        const pts = shape?.pts || [];
+        if (shape?.type === "ellipse" && shape.box) return normalizeBox({ x: shape.box.x, y: shape.box.y, w: shape.box.w, h: shape.box.h });
+        if (!pts.length) return null;
+        let minx = 1, miny = 1, maxx = 0, maxy = 0;
+        for (const p of pts) {
+          const x = Array.isArray(p) ? p[0] : p.x;
+          const y = Array.isArray(p) ? p[1] : p.y;
+          minx = Math.min(minx, x); miny = Math.min(miny, y);
+          maxx = Math.max(maxx, x); maxy = Math.max(maxy, y);
+        }
+        const pad = shape.type === "diagonal" ? 0.015 : 0.01;
+        return normalizeBox({ x: minx - pad, y: miny - pad, w: maxx - minx + pad * 2, h: maxy - miny + pad * 2 });
+      }
+      function manualShapeRegion(shape) {
+        if ((shape.type === "curve" || shape.type === "bezier") && (!shape.pts || shape.pts.length < 2)) return null;
+        if (shape.type === "diagonal" && shape.pts?.length >= 2) {
+          const [a, b] = shape.pts;
+          if (Math.hypot((b[0] - a[0]) * logW(), (b[1] - a[1]) * logH()) < 3) return null;
+        }
+        const b = shapeBounds(shape);
+        if (!b || b.w < 0.005 || b.h < 0.005) return null;
+        return {
+          x: b.x, y: b.y, w: b.w, h: b.h,
+          type: "obj", text: "", desc: "",
+          palette: [shape.color || node._shapeColor || "#ffffff"],
+          manual: true, shape_id: shape.id, shape_hint: shape.type,
+        };
+      }
+      function commitManualShape(shape) {
+        const region = manualShapeRegion(shape);
+        if (!region) return false;
+        node._manualShapes.push(shape);
+        node._boxes.push(region);
+        node._activeIdx = node._boxes.length - 1;
+        node._colorTargetIdx = -1;
+        return true;
+      }
+      function removeManualShapeForBox(box) {
+        if (!box?.shape_id) return;
+        node._manualShapes = node._manualShapes.filter((s) => s.id !== box.shape_id);
+      }
+      function syncManualShapeToBox(box, prevBox, nextBox) {
+        if (!box?.shape_id || !prevBox || !nextBox) return;
+        const shape = node._manualShapes.find((s) => s.id === box.shape_id);
+        if (!shape) return;
+        shape.color = (nextBox.palette || []).find(Boolean) || shape.color;
+        if (shape.type === "ellipse") {
+          shape.box = { x: r4(nextBox.x), y: r4(nextBox.y), w: r4(nextBox.w), h: r4(nextBox.h) };
+          return;
+        }
+        const startShape = node._shapeAtStart?.id === shape.id ? node._shapeAtStart : shape;
+        if (!startShape.pts?.length || prevBox.w <= 0 || prevBox.h <= 0) return;
+        shape.pts = startShape.pts.map(([x, y]) => [
+          r4(nextBox.x + ((x - prevBox.x) / prevBox.w) * nextBox.w),
+          r4(nextBox.y + ((y - prevBox.y) / prevBox.h) * nextBox.h),
+        ]);
+        for (const key of ["p0", "p1", "c"]) {
+          if (!Array.isArray(startShape[key])) continue;
+          const [x, y] = startShape[key];
+          shape[key] = [
+            r4(nextBox.x + ((x - prevBox.x) / prevBox.w) * nextBox.w),
+            r4(nextBox.y + ((y - prevBox.y) / prevBox.h) * nextBox.h),
+          ];
+        }
+      }
+      function drawShapeOverlay(shape, active) {
+        if (!shape) return;
+        const W = logW(), H = logH();
+        const col = shape.color || "#ffffff";
+        ctx.save();
+        ctx.strokeStyle = col;
+        ctx.fillStyle = col + (active ? "20" : "12");
+        ctx.lineWidth = active ? 2 : 1.5;
+        ctx.setLineDash(active ? [] : [5, 4]);
+        if (shape.type === "ellipse" && shape.box) {
+          const b = normalizeBox(shape.box);
+          ctx.beginPath();
+          ctx.ellipse((b.x + b.w / 2) * W, (b.y + b.h / 2) * H, Math.max(1, b.w * W / 2), Math.max(1, b.h * H / 2), 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          const pts = shape.pts || [];
+          if (pts.length) {
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0] * W, pts[0][1] * H);
+            for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0] * W, pts[i][1] * H);
+            if (shape.closed) {
+              ctx.closePath();
+              ctx.fill();
+            }
+            ctx.stroke();
+            if (shape.type === "diagclosed" && !shape.closed && pts.length >= 3) {
+              ctx.beginPath();
+              ctx.arc(pts[0][0] * W, pts[0][1] * H, CLOSE_DIAG_PX, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+          }
+        }
+        ctx.restore();
+      }
 
       // ── drawing ──
       let _rafPending = false;
@@ -482,6 +742,14 @@ app.registerExtension({
         ctx.setTransform(d, 0, 0, d, 0, 0);
         ctx.clearRect(0, 0, W, H);
         ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+        if (node._bgImage) {
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, Math.min(1, node._bgOpacity / 100));
+          ctx.drawImage(node._bgImage, 0, 0, W, H);
+          ctx.restore();
+        }
+        for (const shape of node._manualShapes) drawShapeOverlay(shape, false);
+        if (node._shapeDraft) drawShapeOverlay(node._shapeDraft, true);
         const aIdx = (node._focused || node._selected) ? node._activeIdx : -1;
         const order = node._boxes.map((_, i) => i).filter((i) => i !== aIdx);
         if (aIdx >= 0 && aIdx < node._boxes.length) order.push(aIdx);
@@ -493,7 +761,7 @@ app.registerExtension({
           const { x1, y1, x2, y2 } = toPx(b);
           const w = x2 - x1, h = y2 - y1;
           const hovered = i === node._hoverBox || active;
-          if (active) { ctx.fillStyle = "rgba(0,0,0,0.9)"; ctx.fillRect(x1, y1, w, h); }
+          if (active) { ctx.fillStyle = "rgba(0,0,0,0.35)"; ctx.fillRect(x1, y1, w, h); }
           ctx.fillStyle = col + (hovered ? "33" : "1f");
           ctx.fillRect(x1, y1, w, h);
           if (b.nobbox) ctx.setLineDash([6, 4]);
@@ -540,19 +808,111 @@ app.registerExtension({
       }
 
       // ── serialization ──
+      function markGraphDirty() {
+        node.graph?.setDirtyCanvas(true, true);
+        app.graph?.setDirtyCanvas?.(true, true);
+      }
       function serialize() {
-        if (elementsWidget) elementsWidget.value = node._boxes.length ? JSON.stringify(node._boxes) : "";
-        if (stylePaletteWidget) stylePaletteWidget.value = node._stylePalette.length ? JSON.stringify(node._stylePalette) : "";
+        const elementsWidget = findW("elements_data");
+        const stylePaletteWidget = findW("style_palette_data");
+        const manualShapesWidget = findW("manual_shapes_data");
+        if (elementsWidget) {
+          elementsWidget.value = node._boxes.length ? JSON.stringify(node._boxes) : "";
+          elementsWidget.callback?.(elementsWidget.value);
+        }
+        if (stylePaletteWidget) {
+          stylePaletteWidget.value = node._stylePalette.length ? JSON.stringify(node._stylePalette) : "";
+          stylePaletteWidget.callback?.(stylePaletteWidget.value);
+        }
+        if (manualShapesWidget) {
+          manualShapesWidget.value = node._manualShapes.length ? JSON.stringify(node._manualShapes) : "";
+          manualShapesWidget.callback?.(manualShapesWidget.value);
+        }
+        markGraphDirty();
       }
       function serializeAi() {
-        if (aiStateWidget) aiStateWidget.value = JSON.stringify(node._ai);   // never includes the API key
+        const aiStateWidget = findW("ai_state");
+        if (aiStateWidget) {
+          aiStateWidget.value = JSON.stringify(node._ai);   // never includes the API key
+          aiStateWidget.callback?.(aiStateWidget.value);
+        }
+        markGraphDirty();
       }
       function commit() { serialize(); renderPanel(); drawCanvas(); updateTokens(); }
 
       function removeBox(i) {
+        removeManualShapeForBox(node._boxes[i]);
         node._boxes.splice(i, 1);
         if (node._boxes.length === 0) node._activeIdx = -1;
         else if (i <= node._activeIdx) node._activeIdx = Math.max(0, node._activeIdx - 1);
+        node._colorTargetIdx = -1;
+      }
+      function startManualShape(mN) {
+        node._shapeDrawing = true;
+        node._shapeStartN = { x: clamp01(mN.x), y: clamp01(mN.y) };
+        const color = node._shapeColor || "#ffffff";
+        if (node._shapeTool === "curve") {
+          node._shapeDraft = { id: makeId("shape"), type: "curve", color, pts: [[r4(clamp01(mN.x)), r4(clamp01(mN.y))]] };
+        } else if (node._shapeTool === "bezier") {
+          const p = [r4(clamp01(mN.x)), r4(clamp01(mN.y))];
+          node._shapeDraft = { id: makeId("shape"), type: "bezier", color, p0: p, p1: p, c: p, pts: [p, p] };
+        } else if (node._shapeTool === "diagonal") {
+          const p = [r4(clamp01(mN.x)), r4(clamp01(mN.y))];
+          node._shapeDraft = { id: makeId("shape"), type: "diagonal", color, pts: [p, p] };
+        } else {
+          node._shapeDraft = { id: makeId("shape"), type: "ellipse", color, box: { x: mN.x, y: mN.y, w: 0, h: 0 } };
+        }
+        document.addEventListener("mousemove", onManualShapeMove);
+        document.addEventListener("mouseup", onManualShapeUp);
+        drawCanvas();
+      }
+      function onManualShapeMove(e) {
+        if (!node._shapeDrawing || !node._shapeDraft) return;
+        const mN = mouseN(e);
+        if (node._shapeDraft.type === "curve") {
+          const pts = node._shapeDraft.pts;
+          const last = pts[pts.length - 1];
+          if (Math.hypot((mN.x - last[0]) * logW(), (mN.y - last[1]) * logH()) >= 2) {
+            pts.push([r4(clamp01(mN.x)), r4(clamp01(mN.y))]);
+          }
+        } else if (node._shapeDraft.type === "bezier") {
+          node._shapeDraft.p1 = [r4(clamp01(mN.x)), r4(clamp01(mN.y))];
+          const c = { x: (node._shapeDraft.p0[0] + node._shapeDraft.p1[0]) / 2, y: (node._shapeDraft.p0[1] + node._shapeDraft.p1[1]) / 2 };
+          updateBezier(node._shapeDraft, c);
+        } else if (node._shapeDraft.type === "diagonal") {
+          node._shapeDraft.pts[1] = [r4(clamp01(mN.x)), r4(clamp01(mN.y))];
+        } else {
+          node._shapeDraft.box = normalizeBox({
+            x: node._shapeStartN.x, y: node._shapeStartN.y,
+            w: clamp01(mN.x) - node._shapeStartN.x,
+            h: clamp01(mN.y) - node._shapeStartN.y,
+          });
+        }
+        drawCanvas();
+      }
+      function onManualShapeUp() {
+        document.removeEventListener("mousemove", onManualShapeMove);
+        document.removeEventListener("mouseup", onManualShapeUp);
+        const shape = node._shapeDraft;
+        node._shapeDrawing = false;
+        node._shapeStartN = null;
+        node._shapeDraft = null;
+        if (shape?.type === "bezier") {
+          const b = shapeBounds(shape);
+          if (!b || Math.hypot((shape.p1[0] - shape.p0[0]) * logW(), (shape.p1[1] - shape.p0[1]) * logH()) < 3) {
+            drawCanvas();
+            return;
+          }
+          node._bezierPending = shape;
+          node._shapeDraft = shape;
+          drawCanvas();
+          return;
+        }
+        if (shape && commitManualShape(shape)) {
+          commit(); fitNode();
+        } else {
+          drawCanvas();
+        }
       }
 
       // ── pointer interaction ──
@@ -569,17 +929,41 @@ app.registerExtension({
         canvasEl.focus();
         node._hoverTitle = null; node._hoverBox = null;
         const mN = mouseN(e);
+        if (node._bezierPending) {
+          updateBezier(node._bezierPending, mN);
+          commitBezier();
+          e.preventDefault(); e.stopPropagation();
+          return;
+        }
+        if (node._shapeTool === "diagclosed") {
+          addDiagClosedPoint(mN);
+          e.preventDefault(); e.stopPropagation();
+          return;
+        }
+        if (node._shapeTool !== "select") {
+          startManualShape(mN);
+          e.preventDefault(); e.stopPropagation();
+          return;
+        }
         const hit = pickForSelection(mN, e.altKey);
         if (hit) {
           node._activeIdx = hit.index;
+          node._colorTargetIdx = hit.index;
+          const hitColor = (node._boxes[hit.index].palette || []).find(Boolean);
+          if (hitColor && /^#[0-9a-fA-F]{6}$/.test(hitColor)) shapeColor.value = hitColor;
           node._dragMode = hit.mode;
           node._boxAtStart = { ...node._boxes[hit.index] };
+          const shapeId = node._boxes[hit.index].shape_id;
+          const shape = shapeId ? node._manualShapes.find((s) => s.id === shapeId) : null;
+          node._shapeAtStart = shape ? JSON.parse(JSON.stringify(shape)) : null;
         } else {
           node._dragMode = "draw";
-          const nb = { x: mN.x, y: mN.y, w: 0, h: 0, type: "obj", text: "", desc: "", palette: [] };
+          const nb = { x: mN.x, y: mN.y, w: 0, h: 0, type: "obj", text: "", desc: "", palette: [node._shapeColor || "#ffffff"] };
           node._boxes.push(nb);
           node._activeIdx = node._boxes.length - 1;
+          node._colorTargetIdx = -1;
           node._boxAtStart = { ...nb };
+          node._shapeAtStart = null;
         }
         node._drawing = true;
         node._dragStartN = mN;
@@ -589,7 +973,26 @@ app.registerExtension({
         drawCanvas();
       });
       canvasEl.addEventListener("mousemove", (e) => {
-        if (node._drawing) return;
+        if (node._drawing || node._shapeDrawing) return;
+        if (node._bezierPending) {
+          updateBezier(node._bezierPending, mouseN(e));
+          canvasEl.style.cursor = "crosshair";
+          drawCanvas();
+          return;
+        }
+        if (node._diagClosed) {
+          const mN = mouseN(e);
+          const pt = [r4(clamp01(mN.x)), r4(clamp01(mN.y))];
+          node._diagCursor = diagNearStart(pt) ? node._diagClosed.pts[0] : pt;
+          updateDiagPreview();
+          canvasEl.style.cursor = "crosshair";
+          drawCanvas();
+          return;
+        }
+        if (node._shapeTool !== "select") {
+          canvasEl.style.cursor = "crosshair";
+          return;
+        }
         const mN = mouseN(e);
         const ti = titleAt(mN);
         const hit = hitTest(mN);
@@ -654,13 +1057,23 @@ app.registerExtension({
         const nb = JSON.parse(JSON.stringify(copiedBox));
         nb.x = Math.max(0, Math.min(clamp01(nb.x + 0.03), 1 - nb.w));
         nb.y = Math.max(0, Math.min(clamp01(nb.y + 0.03), 1 - nb.h));
-        delete nb.nobbox;
+        delete nb.nobbox; delete nb.manual; delete nb.shape_id; delete nb.shape_hint;
         node._boxes.push(nb);
         node._activeIdx = node._boxes.length - 1;
         commit(); fitNode();
       }
       canvasEl.addEventListener("keydown", (e) => {
-        if (node._drawing) return;
+        if (node._drawing || node._shapeDrawing) return;
+        if (node._bezierPending) {
+          if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelBezier(); }
+          else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); commitBezier(); }
+          return;
+        }
+        if (node._diagClosed) {
+          if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancelDiagClosed(); }
+          else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); commitDiagClosed(); }
+          return;
+        }
         const ctrl = e.ctrlKey || e.metaKey;
         if ((e.key === "Delete" || e.key === "Backspace") && node._activeIdx >= 0) {
           e.preventDefault(); e.stopPropagation();
@@ -675,6 +1088,9 @@ app.registerExtension({
           e.preventDefault(); e.stopPropagation();
           copiedBox = JSON.parse(JSON.stringify(node._boxes[node._activeIdx]));
           pasteBox();
+        } else if (!ctrl && !e.altKey) {
+          const tool = { v: "select", o: "ellipse", l: "diagonal", p: "diagclosed", c: "curve", b: "bezier" }[(e.key || "").toLowerCase()];
+          if (tool) { e.preventDefault(); e.stopPropagation(); setShapeTool(tool); }
         }
       });
 
@@ -684,6 +1100,7 @@ app.registerExtension({
         const dN = { x: mN.x - node._dragStartN.x, y: mN.y - node._dragStartN.y };
         const nb = applyDrag(node._dragMode, node._boxAtStart, dN);
         delete nb.nobbox;
+        syncManualShapeToBox(node._boxes[node._activeIdx], node._boxAtStart, nb);
         node._boxes[node._activeIdx] = nb;
         drawCanvas();
       }
@@ -694,14 +1111,27 @@ app.registerExtension({
         document.removeEventListener("mouseup", onUp);
         const b = node._boxes[node._activeIdx];
         if (b && (b.w < 0.005 || b.h < 0.005) && node._dragMode === "draw") removeBox(node._activeIdx);
+        node._shapeAtStart = null;
         commit();
       }
       canvasEl.addEventListener("contextmenu", (e) => e.preventDefault());
       clearBtn.addEventListener("mousedown", (e) => e.stopPropagation());
       clearBtn.addEventListener("click", () => {
         closeInlineEditor();
-        node._boxes = []; node._activeIdx = -1; node._stylePalette = [];
+        node._bezierPending = null; node._diagClosed = null; node._diagCursor = null; node._shapeDraft = null;
+        node._boxes = []; node._manualShapes = []; node._activeIdx = -1; node._stylePalette = [];
+        node._colorTargetIdx = -1;
         commit(); rebuildStylePalette(); fitNode();
+      });
+      clearShapesBtn.addEventListener("click", () => {
+        closeInlineEditor();
+        node._bezierPending = null; node._diagClosed = null; node._diagCursor = null; node._shapeDraft = null;
+        const ids = new Set(node._manualShapes.map((s) => s.id));
+        node._boxes = node._boxes.filter((b) => !ids.has(b.shape_id));
+        node._manualShapes = [];
+        if (node._activeIdx >= node._boxes.length) node._activeIdx = node._boxes.length ? node._boxes.length - 1 : -1;
+        node._colorTargetIdx = -1;
+        commit(); fitNode();
       });
 
       // ── build caption JSON (mirrors Python key order) ──
@@ -791,7 +1221,9 @@ app.registerExtension({
         const cd = (cap && cap.compositional_deconstruction) || {};
         const els = Array.isArray(cd.elements) ? cd.elements : [];
         node._boxes = els.map((el, i) => bboxElemToBox(el, i)).filter(Boolean);
+        node._manualShapes = [];
         node._activeIdx = node._boxes.length ? 0 : -1;
+        node._colorTargetIdx = -1;
         setWidgetVal("high_level_description", cap.high_level_description || "");
         setWidgetVal("background", cd.background || "");
         const sd = cap.style_description || {};
@@ -831,20 +1263,17 @@ app.registerExtension({
       }
       function refreshBackendUI() {
         const b = node._ai.backend;
-        const isGem = b === "gemini", isOllama = b === "ollama", isLocal = b === "local", isOr = b === "openrouter";
+        const isGem = b === "gemini", isOllama = b === "ollama", isLocal = b === "local";
         localBtn.classList.toggle("active", isLocal);
         ollamaBtn.classList.toggle("active", isOllama);
         gemBtn.classList.toggle("active", isGem);
-        orBtn.classList.toggle("active", isOr);
         gemRow.style.display = isGem ? "" : "none";
         ollamaRow.style.display = isOllama ? "" : "none";
         ollamaHint.style.display = isOllama ? "" : "none";
-        orRow.style.display = isOr ? "" : "none";
-        orHint.style.display = isOr ? "" : "none";
         localRow.style.display = isLocal ? "" : "none";
         // unload-after applies to local (free VRAM) and ollama (keep_alive:0); think to both
         unloadWrap.style.display = (isLocal || isOllama) ? "" : "none";
-        thinkWrap.style.display = (isGem || isOr) ? "none" : "";
+        thinkWrap.style.display = isGem ? "none" : "";
         refreshKeyHint();
         requestAnimationFrame(fitNode);
       }
@@ -852,11 +1281,9 @@ app.registerExtension({
       localBtn.addEventListener("mousedown", (e) => e.stopPropagation());
       ollamaBtn.addEventListener("mousedown", (e) => e.stopPropagation());
       gemBtn.addEventListener("mousedown", (e) => e.stopPropagation());
-      orBtn.addEventListener("mousedown", (e) => e.stopPropagation());
       localBtn.addEventListener("click", () => setBackend("local"));
       ollamaBtn.addEventListener("click", () => setBackend("ollama"));
       gemBtn.addEventListener("click", () => setBackend("gemini"));
-      orBtn.addEventListener("click", () => setBackend("openrouter"));
 
       function refreshDensityUI() {
         const high = node._ai.density === "high";
@@ -887,10 +1314,6 @@ app.registerExtension({
       hostInput.addEventListener("input", () => { node._ai.ollama_host = hostInput.value; serializeAi(); });
       stopProp(ollamaSelect);
       ollamaSelect.addEventListener("change", () => { node._ai.ollama_model = ollamaSelect.value; serializeAi(); });
-      stopProp(orKeyInput);
-      orKeyInput.addEventListener("input", () => { node._orKey = orKeyInput.value; });   // not serialized
-      stopProp(orSelect);
-      orSelect.addEventListener("change", () => { node._ai.openrouter_model = orSelect.value; serializeAi(); });
       stopProp(thinkCb);
       thinkCb.addEventListener("change", () => { node._ai.think = thinkCb.checked; serializeAi(); });
 
@@ -925,6 +1348,38 @@ app.registerExtension({
         e.preventDefault(); e.stopPropagation(); drop.classList.remove("drag");
         setImageFromFile(e.dataTransfer?.files?.[0]);
       });
+
+      function setBackgroundFromFile(file) {
+        if (!file || !file.type.startsWith("image/")) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const img = new Image();
+          img.onload = () => {
+            node._bgImage = img;
+            importBgBtn.textContent = "Change BG";
+            drawCanvas();
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      }
+      function clearBackground() {
+        node._bgImage = null;
+        bgInput.value = "";
+        importBgBtn.textContent = "Import BG";
+        drawCanvas();
+      }
+      stopProp(importBgBtn);
+      importBgBtn.addEventListener("click", () => bgInput.click());
+      stopProp(clearBgBtn);
+      clearBgBtn.addEventListener("click", clearBackground);
+      stopProp(bgOpacity);
+      bgOpacity.addEventListener("input", () => {
+        node._bgOpacity = Number(bgOpacity.value) || 0;
+        bgOpacityVal.textContent = `${node._bgOpacity}%`;
+        drawCanvas();
+      });
+      bgInput.addEventListener("change", () => setBackgroundFromFile(bgInput.files?.[0]));
 
       function setStatus(msg, isErr, busy) {
         status.classList.toggle("err", !!isErr);
@@ -999,37 +1454,12 @@ app.registerExtension({
         finally { ollamaFetchBtn.disabled = false; }
       });
 
-      stopProp(orFetchBtn);
-      orFetchBtn.addEventListener("mousedown", (e) => e.stopPropagation());
-      orFetchBtn.addEventListener("click", async () => {
-        if (!node._orKey) { setStatus("Enter an OpenRouter API key first.", true); return; }
-        orFetchBtn.disabled = true; setStatus("Fetching OpenRouter models…", false, true);
-        try {
-          const r = await fetch("/ideogram_autoprompter/openrouter/models", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ api_key: node._orKey }),
-          });
-          const data = await r.json();
-          if (!r.ok || data.error) throw new Error(data.error || ("HTTP " + r.status));
-          orSelect.innerHTML = "";
-          for (const m of data.models) {
-            const o = document.createElement("option");
-            o.value = m.id; o.textContent = m.display_name || m.id;
-            orSelect.appendChild(o);
-          }
-          if (node._ai.openrouter_model) orSelect.value = node._ai.openrouter_model;
-          if (!orSelect.value && orSelect.options.length) {
-            orSelect.selectedIndex = 0; node._ai.openrouter_model = orSelect.value; serializeAi();
-          }
-          setStatus(data.models.length + " vision models loaded.");
-        } catch (e) { setStatus("Error: " + e.message, true); }
-        finally { orFetchBtn.disabled = false; }
-      });
-
       generateBtn.addEventListener("mousedown", (e) => e.stopPropagation());
       generateBtn.addEventListener("click", async () => {
         if (node._gening) return;
         if (!ideaTa.value.trim() && !node._image) { setStatus("Enter an idea or add an image.", true); return; }
+        node._ai.idea = ideaTa.value;
+        serializeAi();
         const backend = node._ai.backend;
         if (backend === "gemini" && (!node._apiKey || !modelSelect.value)) {
           setStatus("Set an API key and fetch/select a model.", true); return;
@@ -1037,21 +1467,17 @@ app.registerExtension({
         if (backend === "ollama" && !ollamaSelect.value) {
           setStatus("Fetch and select an Ollama model.", true); return;
         }
-        if (backend === "openrouter" && (!node._orKey || !orSelect.value)) {
-          setStatus("Set an OpenRouter key and fetch/select a model.", true); return;
-        }
         setGenBusy(true); setStatus("Starting…", false, true);
         let poll = backend === "local" ? setInterval(pollStatus, 1200) : null;
         try {
           const model = backend === "gemini" ? modelSelect.value
             : backend === "ollama" ? ollamaSelect.value
-            : backend === "openrouter" ? orSelect.value
             : localModelInput.value.trim();
           const payload = {
             backend, idea: ideaTa.value,
             image_b64: node._image ? node._image.b64 : null,
             model,
-            api_key: backend === "openrouter" ? (node._orKey || "") : (node._apiKey || ""),
+            api_key: node._apiKey || "",
             host: node._ai.ollama_host || DEFAULT_OLLAMA_HOST,
             four_bit: node._ai.four_bit, unload_after: node._ai.unload_after,
             density: node._ai.density, attn: node._ai.attn, think: node._ai.think,
@@ -1106,6 +1532,12 @@ app.registerExtension({
         buildSwatchRow(styleBar, node._stylePalette, MAX_STYLE_COLORS,
           () => { serialize(); drawCanvas(); },
           () => { serialize(); drawCanvas(); rebuildStylePalette(); fitNode(); });
+      }
+      function syncShapeColorForBox(b) {
+        if (!b?.shape_id) return;
+        const shape = node._manualShapes.find((s) => s.id === b.shape_id);
+        const col = (b.palette || []).find(Boolean);
+        if (shape && col) shape.color = col;
       }
       function makeArea(field, value, placeholder, onInput, defaultH) {
         const ta = document.createElement("textarea");
@@ -1162,7 +1594,8 @@ app.registerExtension({
         const pl = document.createElement("span"); pl.className = "ideoap-lbl"; pl.textContent = "colors"; palRow.appendChild(pl);
         b.palette = b.palette || [];
         buildSwatchRow(palRow, b.palette, MAX_ELEM_COLORS,
-          () => { serialize(); drawCanvas(); }, commit);
+          () => { syncShapeColorForBox(b); serialize(); drawCanvas(); },
+          () => { syncShapeColorForBox(b); commit(); });
         panel.appendChild(palRow);
         requestAnimationFrame(fitNode);
       }
@@ -1228,27 +1661,22 @@ app.registerExtension({
           }
           ollamaSelect.value = node._ai.ollama_model;
         }
-        if (node._ai.openrouter_model) {
-          const exists = Array.from(orSelect.options).some((o) => o.value === node._ai.openrouter_model);
-          if (!exists) {
-            const o = document.createElement("option");
-            o.value = node._ai.openrouter_model; o.textContent = node._ai.openrouter_model;
-            orSelect.appendChild(o);
-          }
-          orSelect.value = node._ai.openrouter_model;
-        }
         refreshDensityUI();
         refreshBackendUI();
       }
 
-      // ── restore on load ──
-      chainCallback(node, "onConfigure", function () {
+      function restoreSerializedState() {
+        const elementsWidget = findW("elements_data");
+        const stylePaletteWidget = findW("style_palette_data");
+        const aiStateWidget = findW("ai_state");
+        const manualShapesWidget = findW("manual_shapes_data");
         if (elementsWidget?.value) {
           try {
             const parsed = JSON.parse(elementsWidget.value);
             if (Array.isArray(parsed)) {
               node._boxes = parsed.filter((b) => b && typeof b.x === "number");
               node._activeIdx = node._boxes.length ? 0 : -1;
+              node._colorTargetIdx = -1;
             }
           } catch (e) {}
         }
@@ -1258,12 +1686,35 @@ app.registerExtension({
             if (Array.isArray(sp)) node._stylePalette = sp.filter((c) => typeof c === "string");
           } catch (e) {}
         }
+        if (manualShapesWidget?.value) {
+          try {
+            const parsed = JSON.parse(manualShapesWidget.value);
+            if (Array.isArray(parsed)) node._manualShapes = parsed.filter((s) => s && typeof s.type === "string");
+          } catch (e) {}
+        }
         if (aiStateWidget?.value) {
           try {
             const a = JSON.parse(aiStateWidget.value);
             if (a && typeof a === "object") node._ai = Object.assign(node._ai, a);
           } catch (e) {}
+        } else {
+          for (const w of node.widgets || []) {
+            if (typeof w.value !== "string" || !w.value.includes('"backend"')) continue;
+            try {
+              const a = JSON.parse(w.value);
+              if (a && typeof a === "object" && (a.backend || a.idea)) {
+                node._ai = Object.assign(node._ai, a);
+                serializeAi();
+                break;
+              }
+            } catch (e) {}
+          }
         }
+      }
+
+      // ── restore on load ──
+      chainCallback(node, "onConfigure", function () {
+        restoreSerializedState();
         hideDataWidgets();
         syncCanvasToDims();
         rebuildStylePalette();
@@ -1276,6 +1727,7 @@ app.registerExtension({
 
       // initial layout
       setTimeout(() => {
+        restoreSerializedState();
         hideDataWidgets();
         if (node.size[0] < 400) node.setSize([400, node.size[1]]);
         syncCanvasToDims();
